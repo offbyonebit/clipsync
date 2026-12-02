@@ -514,6 +514,100 @@ def _write_image_to_system_clipboard(png_bytes: bytes) -> bool:
     return False
 
 
+# Clipboard formats password managers set to say "don't record this copy".
+# See nspasteboard.org, KDE Klipper and Windows clipboard history docs.
+_WIN_EXCLUDE_FORMAT = "ExcludeClipboardContentFromMonitorProcessing"
+_WIN_FLAG_FORMATS = ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
+_MAC_CONCEALED_TYPES = ("org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType")
+_KDE_SECRET_HINT = "x-kde-passwordManagerHint"
+
+# A clear of the last synced text is mirrored to peers only this soon after
+# it synced, so a password manager's auto-clear (10 s to 5 min) reaches the
+# other devices without every later empty clipboard wiping theirs.
+_CLEAR_SYNC_WINDOW = 300.0
+
+
+def _windows_clipboard_is_concealed(user32=None, kernel32=None) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    if user32 is None or kernel32 is None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+    if user32.IsClipboardFormatAvailable(user32.RegisterClipboardFormatW(_WIN_EXCLUDE_FORMAT)):
+        return True
+    flags = [user32.RegisterClipboardFormatW(name) for name in _WIN_FLAG_FORMATS]
+    flags = [fmt for fmt in flags if user32.IsClipboardFormatAvailable(fmt)]
+    if not flags or not user32.OpenClipboard(None):
+        return False
+    try:
+        for fmt in flags:
+            handle = user32.GetClipboardData(fmt)
+            pointer = kernel32.GlobalLock(handle) if handle else None
+            if not pointer:
+                continue
+            try:
+                # Each flag holds a DWORD; 0 means "keep this out".
+                if ctypes.c_uint32.from_address(pointer).value == 0:
+                    return True
+            finally:
+                kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+    return False
+
+
+def _linux_clipboard_is_concealed() -> bool:
+    for targets_cmd, hint_cmd in (
+        (
+            ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+            ["xclip", "-selection", "clipboard", "-t", _KDE_SECRET_HINT, "-o"],
+        ),
+        (["wl-paste", "--list-types"], ["wl-paste", "--no-newline", "--type", _KDE_SECRET_HINT]),
+    ):
+        try:
+            targets = subprocess.run(targets_cmd, capture_output=True, timeout=1)
+            if targets.returncode != 0 or _KDE_SECRET_HINT.encode() not in targets.stdout:
+                continue
+            hint = subprocess.run(hint_cmd, capture_output=True, timeout=1)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            continue
+        if hint.returncode == 0 and hint.stdout.strip() == b"secret":
+            return True
+    return False
+
+
+def _clipboard_is_concealed() -> bool:
+    """True when a password manager marked the current clipboard as secret."""
+    try:
+        if sys.platform == "win32":
+            return _windows_clipboard_is_concealed()
+        if sys.platform == "darwin":
+            from AppKit import NSPasteboard
+
+            types = NSPasteboard.generalPasteboard().types() or ()
+            return any(kind in types for kind in _MAC_CONCEALED_TYPES)
+        return _linux_clipboard_is_concealed()
+    except Exception:
+        log.debug("Concealed clipboard check failed", exc_info=True)
+        return False
+
+
 class ClipboardSync:
     """Bidirectional clipboard/file sync with a shared last-value guard."""
 
@@ -543,6 +637,8 @@ class ClipboardSync:
         self._last_inbound_at: float | None = None
         self._outbound_pending = False
         self._replication_status = "Syncthing starting"
+        # Last clip a password manager marked secret; never synced or kept.
+        self._last_concealed: str | bytes | None = None
 
     @property
     def clipboard_file(self) -> Path:
@@ -1083,6 +1179,8 @@ class ClipboardSync:
             if len(image) > self._max_image_bytes():
                 self._last_write_error = f"Image exceeds the {self._max_image_bytes()} byte limit"
                 return
+            if image != self._last_synced and self._skip_concealed(image):
+                return
             with self._lock:
                 if observed_generation != self._generation:
                     return
@@ -1130,7 +1228,9 @@ class ClipboardSync:
             return
 
         current = self._read_clipboard()
-        if current is None or current == "":
+        if current is None or (current == "" and not self._is_clear_of_last_sync()):
+            return
+        if current != self._last_synced and self._skip_concealed(current):
             return
         if self._settings.get("filter_likely_secrets", False) and _looks_like_secret(current):
             self._last_write_error = "Text that looks like a secret was blocked by the privacy filter"
@@ -1179,6 +1279,34 @@ class ClipboardSync:
                 if self._generation == publish_generation and self._last_synced == current:
                     self._last_synced = previous_last_synced
             log.exception("OUT [%s]: Failed to write clipboard file", _HOSTNAME)
+
+    def _skip_concealed(self, value: str | bytes) -> bool:
+        """Keep clips a password manager marked secret off the wire and out of history."""
+        if value != self._last_concealed:
+            with _CLIPBOARD_LOCK:
+                concealed = _clipboard_is_concealed()
+            if not concealed:
+                self._last_concealed = None
+                return False
+            self._last_concealed = value
+            log.info("OUT [%s]: skipped a clip marked secret by a password manager", _HOSTNAME)
+            if isinstance(value, str):
+                self._history.remove_text(value)
+        return True
+
+    def _is_clear_of_last_sync(self) -> bool:
+        """True when the clipboard was just emptied while holding the last synced text."""
+        with self._lock:
+            last = self._last_synced
+            synced_at = max(self._last_outbound_at or 0.0, self._last_inbound_at or 0.0)
+            return (
+                isinstance(last, str)
+                and last != ""
+                and self._last_concealed is None
+                and self._pending_incoming is None
+                and self._last_observed_clipboard == last
+                and time.time() - synced_at <= _CLEAR_SYNC_WINDOW
+            )
 
     def _in_loop(self) -> None:
         """Drain _in_queue and apply remote file changes to the local clipboard.
@@ -1288,6 +1416,7 @@ class ClipboardSync:
                 self._last_synced = pending.value
                 self._last_observed_clipboard = pending.value
                 self._last_inbound_at = time.time()
+                self._last_concealed = None
                 self._last_write_error = None
                 self._pending_incoming = None
                 committed = pending

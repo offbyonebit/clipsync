@@ -609,6 +609,8 @@ def _patch_config(home: Path, api_key: str, folder_path: Path, device_id: str) -
     folder.set("fsWatcherDelayS", "1")
     folder.set("ignorePerms", "false")
     folder.set("autoNormalize", "true")
+    # Keep no conflict copies: each one is a stale clip left in plaintext.
+    _xml_set(folder, "maxConflicts", "0")
 
     seen_ids: set[str] = set()
     for dev_el in preserved_device_elements:
@@ -636,6 +638,21 @@ def _patch_config(home: Path, api_key: str, folder_path: Path, device_id: str) -
     tree.write(config_path, encoding="utf-8", xml_declaration=True)
 
 
+def _remove_clipboard_conflicts(folder_path: Path) -> int:
+    """Delete leftover clipboard.sync-conflict-* copies from older versions."""
+    removed = 0
+    for stem in {Path(config.CLIPBOARD_FILENAME).stem, Path(config.CLIPBOARD_IMAGE_FILENAME).stem}:
+        for path in folder_path.glob(f"{stem}.sync-conflict-*"):
+            try:
+                path.unlink()
+                removed += 1
+            except OSError as exc:
+                log.warning("Could not delete clipboard conflict copy %s: %s", path.name, exc)
+    if removed:
+        log.info("Deleted %d old clipboard conflict copies", removed)
+    return removed
+
+
 def prepare_home(binary: Path, settings: config.Settings) -> str:
     """Ensure a ready-to-use Syncthing home. Returns our device ID."""
     config.ensure_directories()
@@ -646,6 +663,7 @@ def prepare_home(binary: Path, settings: config.Settings) -> str:
     folder_path = Path(settings.get("sync_folder") or config.SYNC_FOLDER)
     folder_path.mkdir(parents=True, exist_ok=True)
     _patch_config(config.SYNCTHING_HOME, api_key, folder_path, device_id)
+    _remove_clipboard_conflicts(folder_path)
     return device_id
 
 

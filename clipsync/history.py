@@ -262,6 +262,16 @@ class ClipboardHistory:
             self._prune_old()
             self._persist_locked()
 
+    def remove_text(self, text: str) -> bool:
+        """Drop every text entry matching *text* (e.g. a password copied earlier)."""
+        with self._lock:
+            kept = [e for e in self._entries if e.kind != "text" or _normalize(e.text) != _normalize(text)]
+            if len(kept) == len(self._entries):
+                return False
+            self._entries = kept
+            self._persist_locked()
+            return True
+
     def start(self) -> None:
         if self._cleanup_thread is not None and self._cleanup_thread.is_alive():
             return
