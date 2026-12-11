@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -517,8 +518,10 @@ def _write_image_to_system_clipboard(png_bytes: bytes) -> bool:
 class ClipboardSync:
     """Bidirectional clipboard/file sync with a shared last-value guard."""
 
-    def __init__(self, settings: config.Settings) -> None:
+    def __init__(self, settings: config.Settings, on_published: Callable[[str], None] | None = None) -> None:
         self._settings = settings
+        # Called with the file name after each local copy lands in the sync folder.
+        self._on_published = on_published
         self._stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._in_thread: threading.Thread | None = None
@@ -814,6 +817,7 @@ class ClipboardSync:
         encoded = text.encode("utf-8")
         payload = encrypt(encoded, passphrase) if passphrase else encoded
         self._atomic_write(path, payload)
+        self._published(path.name)
 
     def _read_image_file(self) -> bytes | None:
         """Return PNG bytes from the shared image file, decrypting if needed."""
@@ -865,6 +869,15 @@ class ClipboardSync:
         passphrase = self._passphrase()
         payload = encrypt(png_bytes, passphrase) if passphrase else png_bytes
         self._atomic_write(path, payload)
+        self._published(path.name)
+
+    def _published(self, name: str) -> None:
+        if self._on_published is None:
+            return
+        try:
+            self._on_published(name)
+        except Exception as exc:  # a failed nudge must never fail the copy
+            log.debug("Publish callback failed for %s: %s", name, exc)
 
     def _seed_from_file(self) -> None:
         """Prime _last_synced from disk so we don't re-emit stale content on startup.

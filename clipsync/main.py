@@ -164,7 +164,7 @@ class ClipSyncApp:
 
         if self.syncthing.client is None:
             raise RuntimeError("Syncthing started but REST client was not initialized")
-        self.clipboard = ClipboardSync(self.settings)
+        self.clipboard = ClipboardSync(self.settings, on_published=self._scan_now)
         self.clipboard.start()
         self._start_status_monitor()
 
@@ -565,7 +565,7 @@ class ClipSyncApp:
         except Exception:
             log.exception("Failed to restart Syncthing for new sync folder %s", new_path)
 
-        self.clipboard = ClipboardSync(self.settings)
+        self.clipboard = ClipboardSync(self.settings, on_published=self._scan_now)
         self.clipboard.start()
         self.file_transfer = FileTransfer(
             self.settings,
@@ -600,6 +600,20 @@ class ClipSyncApp:
         if client is None:
             return ""
         return client.get_device_id()
+
+    def _scan_now(self, name: str) -> None:
+        """Have Syncthing pick up a local copy at once (see SyncthingClient.scan)."""
+        client = self.syncthing.client
+        if client is None:
+            return
+
+        def run() -> None:
+            try:
+                client.scan(name)
+            except Exception as exc:  # the watcher still catches it, just later
+                log.debug("Syncthing scan of %s failed: %s", name, exc)
+
+        threading.Thread(target=run, name="syncthing-scan", daemon=True).start()
 
     def _on_file_received(self, path: Path, sender: str) -> bool:
         downloads = Path.home() / "Downloads"

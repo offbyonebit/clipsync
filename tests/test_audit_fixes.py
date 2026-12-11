@@ -378,7 +378,7 @@ def test_folder_change_restarts_syncthing_and_file_transfer(tmp_path, monkeypatc
     app._start_syncthing_with_retry = lambda: events.append("syncthing.start")
     app._on_file_received = lambda *_a: None
 
-    monkeypatch.setattr(main_mod, "ClipboardSync", lambda _s: _Stub("clipboard"))
+    monkeypatch.setattr(main_mod, "ClipboardSync", lambda _s, **_kwargs: _Stub("clipboard"))
     monkeypatch.setattr(main_mod, "FileTransfer", lambda _s, **_kwargs: _Stub("file_transfer"))
 
     new_folder = tmp_path / "new_sync"

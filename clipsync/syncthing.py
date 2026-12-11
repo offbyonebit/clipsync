@@ -869,6 +869,17 @@ class SyncthingClient:
     def get_folder_status(self, folder_id: str = config.CLIPBOARD_FOLDER_ID) -> dict[str, Any]:
         return self._get(f"/rest/db/status?folder={folder_id}") or {}
 
+    def scan(self, sub: str, folder_id: str = config.CLIPBOARD_FOLDER_ID) -> None:
+        """Ask Syncthing to rescan one file now instead of waiting for its watcher.
+
+        Windows saves a replaced file as a delete plus a create, and Syncthing's
+        watcher holds deletes back for several seconds before it scans.
+        """
+        resp = self._session.post(
+            self._url("/rest/db/scan"), params={"folder": folder_id, "sub": sub}, timeout=_API_TIMEOUT
+        )
+        resp.raise_for_status()
+
     def get_device_completion(self, device_id: str, folder_id: str = config.CLIPBOARD_FOLDER_ID) -> dict[str, Any]:
         return self._get(f"/rest/db/completion?device={device_id}&folder={folder_id}") or {}
 
