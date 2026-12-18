@@ -1,11 +1,18 @@
 # ClipSync
 
-Peer-to-peer clipboard sync for Windows, macOS, and Linux. Copy on one machine,
-paste on another. No account and no ClipSync-operated server. Syncthing may use
-its encrypted public relays when devices cannot connect directly; relays cannot
-read the TLS-encrypted traffic.
+Peer-to-peer clipboard sync across Windows, macOS, and Linux using a Syncthing folder as the transport.
 
-Verified working across Windows, macOS, and Linux, across different networks.
+![ClipSync 10-second demo](docs/media/demo.gif)
+
+1. ClipSync downloads and runs Syncthing itself, then pairs machines through **tray > Add Device** (QR code or device ID).
+2. An OUT loop polls your local clipboard and writes changes to `clipboard.txt`.
+3. An IN loop picks up synced changes and updates the other machine's clipboard — no account and no ClipSync-operated server.
+
+**Install:**
+```bash
+pip install offbyonebit-clipsync
+```
+Prebuilt binaries for Windows and Linux are on [Releases](https://github.com/offbyonebit/clipsync/releases).
 
 ## Why this exists
 
